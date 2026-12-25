@@ -173,6 +173,28 @@ try {
   assert.equal(res.code, 'SESSION_ACTIVE')
   assert.equal(await core.pathExists(logDir), true)
   console.log('PASS active-session gate')
+
+  // 5. trash retention 1-7 days / never
+  env = await fixture()
+  assert.equal(await core.loadRetentionDays(home), 0)
+  assert.equal(await core.saveRetentionDays(2, home), 2)
+  assert.equal(await core.loadRetentionDays(home), 2)
+  const oldName = `1000-${core.shortId(rootId)}`
+  const freshName = `2000-${core.shortId(childId)}`
+  const oldEntry = join(core.trashRoot(home), oldName)
+  const freshEntry = join(core.trashRoot(home), freshName)
+  await mkdir(oldEntry, { recursive: true })
+  await mkdir(freshEntry, { recursive: true })
+  await writeFile(join(oldEntry, 'manifest.json'), JSON.stringify({ entryId: oldName, sessionId: rootId, createdAt: Date.now() - 3 * 86400000 }))
+  await writeFile(join(freshEntry, 'manifest.json'), JSON.stringify({ entryId: freshName, sessionId: childId, createdAt: Date.now() }))
+  const removed = await core.cleanExpiredTrash(home)
+  assert.ok(removed.includes(oldName))
+  assert.equal(await core.pathExists(oldEntry), false)
+  assert.equal(await core.pathExists(freshEntry), true)
+  await core.saveRetentionDays(0, home)
+  assert.equal(await core.cleanExpiredTrash(home).then(r => r.length), 0)
+  assert.equal(await core.pathExists(freshEntry), true)
+  console.log('PASS trash retention')
 } finally {
   await rm(base, { recursive: true, force: true }).catch(() => {})
 }
