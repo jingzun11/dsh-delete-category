@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Delete Session",
+    "description": "Add a Delete Session submenu below Archive Session with deep delete, normal delete and move to trash."
+  }
+}
