@@ -42,6 +42,55 @@ export function trashRoot(home = resolveDshHome()) {
   return join(home, 'dsh-delete-category', 'trash')
 }
 
+export function settingsFile(home = resolveDshHome()) {
+  return join(home, 'dsh-delete-category', 'settings.json')
+}
+
+export async function loadRetentionDays(home = resolveDshHome()) {
+  try {
+    const data = JSON.parse(await readFile(settingsFile(home), 'utf8'))
+    const days = Number(data?.retentionDays)
+    if (Number.isInteger(days) && days >= 0 && days <= 7) return days
+  } catch {}
+  return 0
+}
+
+export async function saveRetentionDays(days, home = resolveDshHome()) {
+  const value = Number(days)
+  if (!Number.isInteger(value) || value < 0 || value > 7) throw new Error('retentionDays must be an integer from 0 to 7')
+  const file = settingsFile(home)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${JSON.stringify({ retentionDays: value }, null, 2)}\n`, 'utf8')
+  return value
+}
+
+export async function cleanExpiredTrash(home = resolveDshHome(), days = null) {
+  const retention = days === null ? await loadRetentionDays(home) : Number(days)
+  if (!Number.isInteger(retention) || retention <= 0 || retention > 7) return []
+  const root = trashRoot(home)
+  if (!await pathExists(root)) return []
+  const cutoff = Date.now() - retention * 24 * 60 * 60 * 1000
+  const removed = []
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const entryDir = join(root, entry.name)
+    let createdAt = 0
+    try {
+      const manifest = JSON.parse(await readFile(join(entryDir, 'manifest.json'), 'utf8'))
+      createdAt = Number(manifest?.createdAt) || 0
+    } catch {}
+    if (!createdAt) {
+      const prefix = Number(entry.name.split('-')[0])
+      if (Number.isFinite(prefix)) createdAt = prefix
+    }
+    if (createdAt && createdAt <= cutoff) {
+      await safeRemove(home, entryDir)
+      removed.push(entry.name)
+    }
+  }
+  return removed
+}
+
 export function assertSessionId(id) {
   if (typeof id !== 'string' || !SESSION_ID.test(id)) {
     throw new Error(`invalid session id: ${String(id)}`)
