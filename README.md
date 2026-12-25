@@ -10,9 +10,13 @@
 
 运行中会话（S1）：任一方案均拒绝执行并提示先停止，零副作用。
 
+## 回收站自动清空
+
+侧栏「回收站」右侧 ✨ 按钮打开小浮窗，可设置 1–7 天按移入时间自动清空，或选择「不清除」。设置保存在 `<DSH_HOME>/dsh-delete-category/settings.json`，宿主每分钟检查一次过期条目。
+
 ## 安装
 
-从 GitHub Releases 下载 `v1.0.2` 源码包（zip 或 tar.gz）并解压，在解压目录内执行 `npm pack` 得到 `dsh-delete-category-1.0.2.tgz`，再通过 `plugin_manager` 的 `install_bundle` 安装；`cordis.patch.yml` 会自动挂载 Host 插件，Client 部分由 `dsh.client.inject` 装配。也可把本目录直接打包为 `.tgz`（包内根路径为 `package/`）后安装。
+从 GitHub Releases 下载 `v1.0.3` 源码包（zip 或 tar.gz）并解压，在解压目录内执行 `npm pack` 得到 `dsh-delete-category-1.0.3.tgz`，再通过 `plugin_manager` 的 `install_bundle` 安装；`cordis.patch.yml` 会自动挂载 Host 插件，Client 部分由 `dsh.client.inject` 装配。也可把本目录直接打包为 `.tgz`（包内根路径为 `package/`）后安装。
 
 ## 测试
 
