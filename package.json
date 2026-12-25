@@ -1,6 +1,6 @@
 {
   "name": "dsh-delete-category",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Add a three-tier Delete Session submenu below Archive Session with deep, normal and light (trash) deletion",
   "type": "module",
   "license": "MIT",
