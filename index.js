@@ -1,4 +1,14 @@
-import { assertSessionId, buildScope, executeScope, listTrash, resolveDshHome, restoreTrash } from './core.js'
+import {
+  assertSessionId,
+  buildScope,
+  cleanExpiredTrash,
+  executeScope,
+  listTrash,
+  loadRetentionDays,
+  resolveDshHome,
+  restoreTrash,
+  saveRetentionDays,
+} from './core.js'
 
 export const name = 'dsh-delete-category'
 export const inject = ['connection']
@@ -23,14 +33,25 @@ export function apply(ctx) {
       try {
         const body = await request.json()
         const action = body?.action
+        const home = resolveDshHome()
+        if (action === 'get-settings') {
+          await cleanExpiredTrash(home)
+          return reply({ ok: true, retentionDays: await loadRetentionDays(home) })
+        }
+        if (action === 'set-settings') {
+          const retentionDays = await saveRetentionDays(body.days, home)
+          return reply({ ok: true, retentionDays })
+        }
         if (action === 'list-trash') {
-          return reply({ ok: true, home: resolveDshHome(), entries: await listTrash() })
+          await cleanExpiredTrash(home)
+          return reply({ ok: true, home, entries: await listTrash() })
         }
         if (action === 'restore') {
           const result = await restoreTrash(c, body.entryId)
           return reply(result, result.ok === false ? 409 : 200)
         }
         if (action === 'preview' || action === 'execute') {
+          await cleanExpiredTrash(home)
           const sessionId = assertSessionId(body.sessionId)
           const mode = body.mode
           if (!['light', 'normal', 'deep'].includes(mode)) throw new Error(`invalid mode: ${mode}`)
@@ -65,6 +86,16 @@ export function apply(ctx) {
       () => register({ path: ROUTE, methods: ['POST'], requestBody: 'buffered', fetch: handler }),
       'dsh-delete-category: route',
     )
+    c.effect(() => {
+      let stopped = false
+      const tick = async () => {
+        if (stopped) return
+        try { await cleanExpiredTrash(resolveDshHome()) } catch {}
+      }
+      const timer = setInterval(tick, 60 * 1000)
+      timer.unref?.()
+      return () => { stopped = true; clearInterval(timer) }
+    }, 'dsh-delete-category: trash retention timer')
   })
 }
 
