@@ -12,7 +12,7 @@
 
 ## 安装
 
-在 GitHub Releases 下载 `dsh-delete-category-1.0.2.tgz`，通过 `plugin_manager` 的 `install_bundle` 安装；`cordis.patch.yml` 会自动挂载 Host 插件，Client 部分由 `dsh.client.inject` 装配。也可将本目录打包为 `.tgz`（包内根路径为 `package/`）后安装。
+从 GitHub Releases 下载 `v1.0.2` 源码包（zip 或 tar.gz）并解压，在解压目录内执行 `npm pack` 得到 `dsh-delete-category-1.0.2.tgz`，再通过 `plugin_manager` 的 `install_bundle` 安装；`cordis.patch.yml` 会自动挂载 Host 插件，Client 部分由 `dsh.client.inject` 装配。也可把本目录直接打包为 `.tgz`（包内根路径为 `package/`）后安装。
 
 ## 测试
 
