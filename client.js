@@ -12,8 +12,12 @@ window.__ModuleLoader__.load({
       'menu.delete': '删除会话',
       'menu.deep': '深度删除',
       'menu.normal': '正常删除',
-      'menu.light': '轻度删除（移入回收站，可恢复）',
+      'menu.light': '轻度删除',
       'footer.trash': '回收站',
+      'settings.title': '回收站自动清空',
+      'settings.never': '不清除',
+      'settings.days': '{n} 天',
+      'settings.hint': '按移入时间自动清空回收站',
       'title.deep': '深度删除确认',
       'title.normal': '正常删除确认',
       'title.trash': '已删除会话回收站',
@@ -49,8 +53,12 @@ window.__ModuleLoader__.load({
       'menu.delete': 'Delete Session',
       'menu.deep': 'Deep Delete',
       'menu.normal': 'Normal Delete',
-      'menu.light': 'Light Delete (Move to Trash, Recoverable)',
+      'menu.light': 'Light Delete',
       'footer.trash': 'Trash',
+      'settings.title': 'Trash auto-clean',
+      'settings.never': 'Never clear',
+      'settings.days': '{n} day(s)',
+      'settings.hint': 'Auto-empty trash by moved-at time',
       'title.deep': 'Confirm Deep Delete',
       'title.normal': 'Confirm Normal Delete',
       'title.trash': 'Deleted Sessions Trash',
@@ -99,6 +107,7 @@ window.__ModuleLoader__.load({
     }
 
     const overlay = createStore(null);
+    const settingsPopup = createStore(null);
     let dismissTimer = null;
 
     function notify(message, isError) {
@@ -135,7 +144,90 @@ window.__ModuleLoader__.load({
     }
 
     function DeletionIcon({ icon }) {
-      return h(Glyph, { size: 14, color: icon?.key === 'dsh-delete-category.deep' ? 'var(--dsw-alias-state-danger, #e56a6a)' : 'currentColor' });
+      const isDeep = icon?.key === 'dsh-delete-category.deep';
+      const isNormal = icon?.key === 'dsh-delete-category.normal';
+      const color = isDeep ? 'var(--dsw-alias-state-danger, #e56a6a)' : (isNormal ? '#4ade80' : 'currentColor');
+      return h('svg', {
+        width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true',
+        ...(isNormal ? { 'data-dcd-normal': '1' } : {}),
+      }, h('path', {
+        d: 'M2.5 4.2h11M6 2.5h4M4 4.2l.6 9.1h6.8l.6-9.1M6.6 6.4v4.8M9.4 6.4v4.8',
+        stroke: color, 'stroke-width': 1.25, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      }));
+    }
+
+    function Sparkle() {
+      return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('path', {
+          d: 'M8 1.6l1.35 3.75L13.1 6.7l-3.75 1.35L8 11.8 6.65 8.05 2.9 6.7l3.75-1.35L8 1.6zm4.3 8.1l.65 1.8 1.8.65-1.8.65-.65 1.8-.65-1.8-1.8-.65 1.8-.65.65-1.8z',
+          fill: 'currentColor',
+        }),
+      );
+    }
+
+    function SettingsPopover({ t }) {
+      const state = useSyncExternalStore(settingsPopup.subscribe, settingsPopup.get, settingsPopup.get);
+      const [days, setDays] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+
+      useEffect(() => {
+        if (!state) return;
+        api({ action: 'get-settings' })
+          .then((result) => {
+            if (result?.ok) setDays(result.retentionDays);
+            else setError(result?.message || 'load failed');
+          })
+          .catch((err) => setError(err?.message || String(err)));
+      }, [state]);
+
+      useEffect(() => {
+        if (!state) return;
+        const onKey = (event) => { if (event.key === 'Escape') settingsPopup.set(null); };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [state]);
+
+      useEffect(() => {
+        if (!state) return;
+        const onPointerDown = (event) => {
+          if (event.target?.closest?.('.dcd-popover, .dcd-footer-sparkle')) return;
+          settingsPopup.set(null);
+        };
+        document.addEventListener('pointerdown', onPointerDown, true);
+        return () => document.removeEventListener('pointerdown', onPointerDown, true);
+      }, [state]);
+
+      if (!state) return null;
+      const choose = async (value) => {
+        if (busy) return;
+        setBusy(true);
+        const result = await api({ action: 'set-settings', days: value })
+          .catch(err => ({ ok: false, message: err?.message || String(err) }));
+        setBusy(false);
+        if (result?.ok) { setDays(result.retentionDays); settingsPopup.set(null); }
+        else setError(result?.message || 'save failed');
+      };
+
+      return h('div', {
+        className: 'dcd-popover',
+        style: { left: `${state.x}px`, top: `${state.y}px` },
+        role: 'dialog',
+        'aria-label': t('settings.title'),
+      },
+        h('div', { className: 'dcd-popover-title' }, t('settings.title')),
+        h('div', { className: 'dcd-popover-hint' }, t('settings.hint')),
+        error ? h('div', { className: 'dcd-error' }, error) : null,
+        h('div', { className: 'dcd-popover-options' },
+          [0, 1, 2, 3, 4, 5, 6, 7].map((value) => h('button', {
+            key: value,
+            type: 'button',
+            className: `dcd-popover-option${days === value ? ' active' : ''}`,
+            disabled: busy || days === null,
+            onClick: () => choose(value),
+          }, value === 0 ? t('settings.never') : format(t('settings.days'), { n: value }))),
+        ),
+      );
     }
 
     function Modal({ title, onClose, children, footer, width }) {
@@ -299,27 +391,46 @@ window.__ModuleLoader__.load({
     function Overlay({ t }) {
       const state = useSyncExternalStore(overlay.subscribe, overlay.get, overlay.get);
       const close = useCallback(() => overlay.set(null), []);
-      if (!state) return null;
-      if (state.kind === 'confirm') return h(ConfirmView, { state, t, onClose: close });
-      if (state.kind === 'trash') return h(TrashView, { t, onClose: close });
-      return h(Modal, {
+      let dialog = null;
+      if (state?.kind === 'confirm') dialog = h(ConfirmView, { state, t, onClose: close });
+      else if (state?.kind === 'trash') dialog = h(TrashView, { t, onClose: close });
+      else if (state) dialog = h(Modal, {
         title: t(state.isError ? 'error' : 'title.notice'),
         onClose: close,
         width: 'min(460px, calc(100vw - 32px))',
         footer: h('button', { className: 'dcd-btn', onClick: close }, t('close')),
       }, h('div', { className: state.isError ? 'dcd-error' : 'dcd-msg' }, state.message));
+      return h(React.Fragment, null, dialog, h(SettingsPopover, { t }));
     }
 
     function FooterAction({ wide, t }) {
-      return h('button', {
-        type: 'button',
-        className: 'dcd-footer',
-        title: t('footer.trash'),
-        'aria-label': t('footer.trash'),
-        onClick: () => overlay.set({ kind: 'trash' }),
-      },
-        h(Glyph, { size: 15 }),
-        wide ? h('span', { className: 'dcd-footer-label' }, t('footer.trash')) : null,
+      const openSettings = (event) => {
+        event.stopPropagation();
+        if (settingsPopup.get()) { settingsPopup.set(null); return; }
+        const rect = event.currentTarget.getBoundingClientRect();
+        settingsPopup.set({
+          x: Math.max(8, Math.min(rect.left - 220, window.innerWidth - 260)),
+          y: Math.max(8, rect.top - 238),
+        });
+      };
+      return h('div', { className: 'dcd-footer-row' },
+        h('button', {
+          type: 'button',
+          className: 'dcd-footer',
+          title: t('footer.trash'),
+          'aria-label': t('footer.trash'),
+          onClick: () => overlay.set({ kind: 'trash' }),
+        },
+          h(Glyph, { size: 15 }),
+          wide ? h('span', { className: 'dcd-footer-label' }, t('footer.trash')) : null,
+        ),
+        wide ? h('button', {
+          type: 'button',
+          className: 'dcd-footer-sparkle',
+          title: t('settings.title'),
+          'aria-label': t('settings.title'),
+          onClick: openSettings,
+        }, h(Sparkle)) : null,
       );
     }
 
@@ -359,9 +470,20 @@ window.__ModuleLoader__.load({
 .dcd-trash-id{font-family:var(--dsw-font-mono,monospace);overflow-wrap:anywhere}
 .dcd-trash-meta{font-size:11px;color:var(--dsw-alias-label-tertiary,#8b8b96)}
 .dcd-msg{white-space:pre-wrap;overflow-wrap:anywhere}
-.dcd-footer{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:transparent;border:0;color:inherit;cursor:pointer;border-radius:8px;padding:6px 8px;font-size:12px}
+.dcd-footer-row{display:flex;align-items:center;width:100%;min-width:0;position:relative}
+.dcd-footer{flex:1;min-width:0;display:inline-flex;align-items:center;justify-content:flex-start;gap:6px;background:transparent;border:0;color:inherit;cursor:pointer;border-radius:8px;padding:6px 8px;font-size:14px;line-height:22px}
 .dcd-footer:hover{background:var(--dsw-alias-interactive-bg-hover,#303038)}
 .dcd-footer-label{white-space:nowrap}
+.dcd-footer-sparkle{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;background:transparent;border:0;color:inherit;cursor:pointer;border-radius:6px;padding:6px 8px;opacity:.8}
+.dcd-footer-sparkle:hover{background:var(--dsw-alias-interactive-bg-hover,#303038);opacity:1}
+.dcd-popover{position:fixed;z-index:10001;width:240px;background:var(--dsw-alias-bg-l1,#202024);color:var(--dsw-alias-text-primary,#e8e8ea);border:1px solid var(--dsw-alias-border-l1,#3b3b42);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.45);padding:12px;font-size:13px}
+.dcd-popover-title{font-size:14px;font-weight:600;margin-bottom:4px}
+.dcd-popover-hint{font-size:11px;color:var(--dsw-alias-label-tertiary,#8b8b96);margin-bottom:10px}
+.dcd-popover-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.dcd-popover-option{background:var(--dsw-alias-interactive-bg,#2b2b31);color:inherit;border:1px solid var(--dsw-alias-border-l1,#3b3b42);border-radius:6px;padding:5px 6px;cursor:pointer;font-size:12px}
+.dcd-popover-option:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,#35353d)}
+.dcd-popover-option.active{border-color:#4ade80;color:#4ade80}
+[role="menuitem"]:has(svg[data-dcd-normal="1"]) [class*="itemLabel"]{color:#4ade80!important}
 `;
 
     function installStyles() {
@@ -433,7 +555,7 @@ window.__ModuleLoader__.load({
               {
                 id: 'delete.normal',
                 label: translate('menu.normal'),
-                icon: { key: 'dsh-delete-category.delete' },
+                icon: { key: 'dsh-delete-category.normal' },
                 run: () => overlay.set({ kind: 'confirm', sessionId: target.sessionId, displayTitle: target.displayTitle, mode: 'normal' }),
               },
               {
@@ -456,6 +578,11 @@ window.__ModuleLoader__.load({
           key: 'dsh-delete-category.deep',
           locale: NS,
         }, DeletionIcon)), 'dsh-delete-category: deep icon');
+        ctx.effect(() => ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+          name: 'contextMenu.icon',
+          key: 'dsh-delete-category.normal',
+          locale: NS,
+        }, DeletionIcon)), 'dsh-delete-category: normal icon');
 
         ctx.effect(() => ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
