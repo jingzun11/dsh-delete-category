@@ -2,12 +2,16 @@ import {
   assertSessionId,
   buildScope,
   cleanExpiredTrash,
+  dismissTrashEntry,
+  drainPendingRetries,
   executeScope,
+  inspectSession,
   listTrash,
-  loadRetentionDays,
+  loadSettings,
+  removeTrashEntry,
   resolveDshHome,
   restoreTrash,
-  saveRetentionDays,
+  saveSettings,
 } from './core.js'
 
 export const name = 'dsh-delete-category'
@@ -35,35 +39,38 @@ export function apply(ctx) {
         const action = body?.action
         const home = resolveDshHome()
         if (action === 'get-settings') {
-          await cleanExpiredTrash(home)
-          return reply({ ok: true, retentionDays: await loadRetentionDays(home) })
+          await cleanExpiredTrash(c, home)
+          return reply({ ok: true, ...(await loadSettings(home)) })
+        }
+        if (action === 'inspect') {
+          return reply({ ok: true, info: await inspectSession(c, body.sessionId) })
         }
         if (action === 'set-settings') {
-          const retentionDays = await saveRetentionDays(body.days, home)
-          return reply({ ok: true, retentionDays })
+          return reply({ ok: true, ...(await saveSettings(body, home)) })
         }
         if (action === 'list-trash') {
-          await cleanExpiredTrash(home)
+          await cleanExpiredTrash(c, home)
+          await drainPendingRetries(c)
           return reply({ ok: true, home, entries: await listTrash() })
         }
         if (action === 'restore') {
-          const result = await restoreTrash(c, body.entryId)
+          const result = await restoreTrash(c, body.entryId, { onConflict: body.onConflict })
           return reply(result, result.ok === false ? 409 : 200)
         }
+        if (action === 'remove-trash') {
+          const result = await removeTrashEntry(c, body.entryId)
+          return reply(result)
+        }
+        if (action === 'dismiss-trash') {
+          const result = await dismissTrashEntry(body.entryId)
+          return reply(result)
+        }
         if (action === 'preview' || action === 'execute') {
-          await cleanExpiredTrash(home)
+          await cleanExpiredTrash(c, home)
           const sessionId = assertSessionId(body.sessionId)
           const mode = body.mode
           if (!['light', 'normal', 'deep'].includes(mode)) throw new Error(`invalid mode: ${mode}`)
           const scope = await buildScope(c, { sessionId, mode })
-          if (scope.active.length > 0) {
-            return reply({
-              ok: false,
-              code: 'SESSION_ACTIVE',
-              message: '会话仍在运行，请先停止后再删除',
-              active: scope.active,
-            }, 409)
-          }
           if (action === 'preview') {
             return reply({ ok: true, scope })
           }
@@ -73,7 +80,7 @@ export function apply(ctx) {
           if (body.digest !== scope.digest) {
             return reply({ ok: false, code: 'STALE_SCOPE', message: '删除范围已变化，请重新确认' }, 409)
           }
-          const result = await executeScope(c, scope)
+          const result = await executeScope(c, scope, { displayTitle: body.displayTitle })
           return reply(result, result.ok === false ? 409 : 200)
         }
         return reply({ ok: false, message: `unknown action: ${String(action)}` }, 400)
@@ -90,12 +97,16 @@ export function apply(ctx) {
       let stopped = false
       const tick = async () => {
         if (stopped) return
-        try { await cleanExpiredTrash(resolveDshHome()) } catch {}
+        try { await cleanExpiredTrash(c, resolveDshHome()) } catch {}
       }
       const timer = setInterval(tick, 60 * 1000)
       timer.unref?.()
       return () => { stopped = true; clearInterval(timer) }
     }, 'dsh-delete-category: trash retention timer')
+    c.effect(() => {
+      Promise.resolve().then(() => drainPendingRetries(c)).catch(() => {})
+      return () => {}
+    }, 'dsh-delete-category: pending retries')
   })
 }
 
