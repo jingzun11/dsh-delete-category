@@ -3,6 +3,21 @@ import { cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
+/**
+ * 删除彻底性审计（v1.0.4）：
+ * - 普通/深度删除：removeItems 对每条 action='delete' 调用 fs.rm(recursive,force)，
+ *   对 storage/session_projcache/sessions/<id>.json[.bak.*] 为真实 unlink，不重命名、不搬移、不备份。
+ * - 回收删除到期执行与回收站内永久移除：finalizeTrashEntry 对 manifest.moves[].to（已搬入回收站的原文件）
+ *   以及 manifest.normalItems 中的附件/派生缓存同样调用 removeItems 真实 unlink，随后删除 manifest 与条目目录。
+ * - 索引：DSH 的 session-query-sqlite（如启用）为派生索引，按 sessionPersistence.list() 对账并在
+ *   persistentDeletes 上执行 DELETE FROM persisted_docs / persisted_sessions；删除主日志后不会复活。
+ *   本机 DSH_HOME 未发现持久 SQLite 会话索引文件；cost-meter ledger / recent.json / favorites 由本插件重写。
+ * - 缓存/副本：请求图片派生缓存按官方 variant 公式命中后 unlink；独占附件与溢出目录 unlink；
+ *   工作区产物在深度删除中仅删可证明新建且未改动的文件。
+ *   已知残余：浏览器/Electron 自身 UI 缓存、chrome.storage.local/LevelDB（若宿主启用）不属于 DSH_HOME
+ *   会话数据，本插件不直接清理；共享附件、未命中 variant 的缩略图、工作区未证明新建文件按范围保留。
+ *   v1.0.4 之前生成的旧回收站条目若无 normalItems，仅能清理已搬入回收站的文件，附件/派生缓存需恢复后执行正常删除。
+ */
 const SESSION_ID = /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HEX_ID = /^sha256:([0-9a-f]{64})$/i
 const REQUEST_IMAGE_TRANSFORM_VERSION = 'request-image-v7'
@@ -46,47 +61,172 @@ export function settingsFile(home = resolveDshHome()) {
   return join(home, 'dsh-delete-category', 'settings.json')
 }
 
-export async function loadRetentionDays(home = resolveDshHome()) {
+export function pendingFile(home = resolveDshHome()) {
+  return join(home, 'dsh-delete-category', 'pending.json')
+}
+
+export async function loadPending(home = resolveDshHome()) {
   try {
-    const data = JSON.parse(await readFile(settingsFile(home), 'utf8'))
-    const days = Number(data?.retentionDays)
-    if (Number.isInteger(days) && days >= 0 && days <= 7) return days
+    const data = JSON.parse(await readFile(pendingFile(home), 'utf8'))
+    return Array.isArray(data?.entries) ? data.entries.filter(e => e && typeof e.sessionId === 'string') : []
   } catch {}
-  return 0
+  return []
+}
+
+export async function savePending(entries, home = resolveDshHome()) {
+  const file = pendingFile(home)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${JSON.stringify({ entries }, null, 2)}\n`, 'utf8')
+}
+
+export async function enqueuePending(sessionId, mode, home = resolveDshHome()) {
+  const entries = await loadPending(home)
+  const existing = entries.find(e => e.sessionId === sessionId)
+  if (existing) {
+    existing.mode = mode
+    existing.at = Date.now()
+  } else {
+    entries.push({ sessionId, mode, at: Date.now() })
+  }
+  await savePending(entries, home)
+}
+
+export async function drainPendingRetries(ctx) {
+  const home = resolveDshHome()
+  const entries = await loadPending(home)
+  const remaining = []
+  for (const entry of entries) {
+    try {
+      const release = await forceReleaseSessions(ctx, [entry.sessionId])
+      if (!release.released) {
+        remaining.push(entry)
+        continue
+      }
+      const scope = await buildScope(ctx, { sessionId: entry.sessionId, mode: entry.mode || 'normal' })
+      if (scope.active.length > 0) {
+        remaining.push(entry)
+        continue
+      }
+      await executeScope(ctx, scope)
+      await runHygiene(ctx, home)
+    } catch {
+      remaining.push(entry)
+    }
+  }
+  await savePending(remaining, home)
+  return { attempted: entries.length, remaining: remaining.length }
+}
+
+export async function loadSettings(home = resolveDshHome()) {
+  let data = {}
+  try { data = JSON.parse(await readFile(settingsFile(home), 'utf8')) || {} } catch {}
+  const days = Number(data.retentionDays)
+  const confirmAfter = {
+    deep: data.confirmAfter?.deep !== false,
+    normal: data.confirmAfter?.normal !== false,
+    light: data.confirmAfter?.light !== false,
+  }
+  return {
+    retentionDays: Number.isInteger(days) && days >= 0 && days <= 7 ? days : 0,
+    confirmAfter,
+  }
+}
+
+export async function updateTrashExpirations(home, days) {
+  const root = trashRoot(home)
+  if (!await pathExists(root)) return
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const file = join(root, entry.name, 'manifest.json')
+    try {
+      const manifest = JSON.parse(await readFile(file, 'utf8'))
+      manifest.expiresAt = days > 0 && Number(manifest.createdAt)
+        ? Number(manifest.createdAt) + days * 24 * 60 * 60 * 1000
+        : null
+      await writeFile(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+    } catch {}
+  }
+}
+
+export async function saveSettings(patch, home = resolveDshHome()) {
+  const current = await loadSettings(home)
+  const next = {
+    retentionDays: current.retentionDays,
+    confirmAfter: { ...current.confirmAfter },
+  }
+  const rawDays = patch?.retentionDays !== undefined ? patch.retentionDays : patch?.days
+  let changedRetention = false
+  if (rawDays !== undefined) {
+    const value = Number(rawDays)
+    if (!Number.isInteger(value) || value < 0 || value > 7) throw new Error('retentionDays must be an integer from 0 to 7')
+    next.retentionDays = value
+    changedRetention = true
+  }
+  if (patch?.confirmAfter && typeof patch.confirmAfter === 'object') {
+    for (const key of Object.keys(next.confirmAfter)) {
+      if (patch.confirmAfter[key] !== undefined) next.confirmAfter[key] = patch.confirmAfter[key] === true
+    }
+  }
+  const file = settingsFile(home)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+  if (changedRetention) await updateTrashExpirations(home, next.retentionDays)
+  return next
+}
+
+export async function loadRetentionDays(home = resolveDshHome()) {
+  return (await loadSettings(home)).retentionDays
 }
 
 export async function saveRetentionDays(days, home = resolveDshHome()) {
-  const value = Number(days)
-  if (!Number.isInteger(value) || value < 0 || value > 7) throw new Error('retentionDays must be an integer from 0 to 7')
-  const file = settingsFile(home)
-  await mkdir(dirname(file), { recursive: true })
-  await writeFile(file, `${JSON.stringify({ retentionDays: value }, null, 2)}\n`, 'utf8')
-  return value
+  return (await saveSettings({ retentionDays: days }, home)).retentionDays
 }
 
-export async function cleanExpiredTrash(home = resolveDshHome(), days = null) {
+/**
+ * 回收删除到期执行：按正常删除逻辑真实 unlink 已搬入回收站的文件与 normalItems，
+ * 然后清理回收站条目目录；无任何备份，不重新进入回收流程。
+ */
+export async function finalizeTrashEntry(ctx, home, entryDir, manifest) {
+  const items = []
+  for (const move of manifest.moves || []) {
+    const category = move.kind === 'logs' ? '会话日志目录'
+      : move.kind === 'projcache' ? '投影缓存' : '临时溢出目录'
+    items.push({ action: 'delete', category, path: move.to, root: home })
+  }
+  for (const item of manifest.normalItems || []) {
+    if (['会话日志目录', '投影缓存', '临时溢出目录'].includes(item.category)) continue
+    items.push({ ...item, root: item.root || home })
+  }
+  await removeItems(items, home)
+  await rm(entryDir, { recursive: true, force: true, maxRetries: 3 })
+  await runHygiene(ctx, home)
+}
+
+export async function cleanExpiredTrash(ctx, home = resolveDshHome(), days = null) {
+  if (typeof ctx === 'string' && home === resolveDshHome()) {
+    home = ctx
+    ctx = null
+  }
+  ctx = ctx || { get: () => undefined, parallel: async () => {}, waterfall: async () => [] }
   const retention = days === null ? await loadRetentionDays(home) : Number(days)
   if (!Number.isInteger(retention) || retention <= 0 || retention > 7) return []
   const root = trashRoot(home)
   if (!await pathExists(root)) return []
-  const cutoff = Date.now() - retention * 24 * 60 * 60 * 1000
   const removed = []
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
     const entryDir = join(root, entry.name)
-    let createdAt = 0
+    const file = join(entryDir, 'manifest.json')
     try {
-      const manifest = JSON.parse(await readFile(join(entryDir, 'manifest.json'), 'utf8'))
-      createdAt = Number(manifest?.createdAt) || 0
-    } catch {}
-    if (!createdAt) {
-      const prefix = Number(entry.name.split('-')[0])
-      if (Number.isFinite(prefix)) createdAt = prefix
-    }
-    if (createdAt && createdAt <= cutoff) {
-      await safeRemove(home, entryDir)
+      const manifest = JSON.parse(await readFile(file, 'utf8'))
+      const createdAt = Number(manifest?.createdAt) || 0
+      const expiresAt = manifest?.expiresAt !== undefined
+        ? Number(manifest.expiresAt)
+        : (createdAt ? createdAt + retention * 24 * 60 * 60 * 1000 : 0)
+      if (!expiresAt || expiresAt > Date.now()) continue
+      await finalizeTrashEntry(ctx, home, entryDir, manifest)
       removed.push(entry.name)
-    }
+    } catch {}
   }
   return removed
 }
@@ -526,11 +666,18 @@ async function scanTextFiles(root, ids, onMatch, skipNames = []) {
   }
 }
 
-async function buildClosure(registry, persistence, rootId) {
+async function buildClosure(ctx, registry, persistence, rootId) {
   const headers = new Map()
   for (const snapshot of await persistence.list()) {
     if (snapshot?.header?.id) headers.set(snapshot.header.id, snapshot.header)
   }
+  try {
+    for (const session of ctx?.get?.('sessions')?.list?.() || []) {
+      if (session?.header?.id && !headers.has(session.header.id)) {
+        headers.set(session.header.id, session.header)
+      }
+    }
+  } catch {}
   for (const workspace of registry.list()) {
     for (const header of workspace.getSessionHeaders?.() || []) {
       if (header?.id && !headers.has(header.id)) headers.set(header.id, header)
@@ -550,9 +697,161 @@ async function buildClosure(registry, persistence, rootId) {
   return { closure, headers }
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function isLoaded(sessions, agents, id) {
+  return sessions?.get?.(id) !== undefined || agents?.get?.(id) !== undefined
+}
+
+/**
+ * 直接释放宿主 live 注册表（参考 @angela_lwh/dsh-archive-purge）：
+ * 先 workspace/session-stop + agent.cancel(disposed) + whenIdle 切断工作状态，
+ * 再调用 sessions.store.get(id).detach() 与 agents.detachEntered(entry)，
+ * 让 session/disposed、agent/disposed 正常发出并关闭写句柄。
+ * 不做「先归档再删除」，也不依赖重启。
+ */
+export async function forceReleaseSessions(ctx, ids) {
+  const sessions = ctx.get('sessions')
+  const agents = ctx.get('agents')
+  const persistence = ctx.get('sessionPersistence')
+  const registry = ctx.get('workspaceRegistry')
+  let closure = new Set(ids)
+  try {
+    const built = await buildClosure(ctx, registry, persistence, ids[0])
+    for (const id of ids) closure.add(id)
+    for (const id of built.closure) closure.add(id)
+  } catch {}
+  const all = [...closure]
+  for (const id of all) {
+    try { await ctx.parallel('workspace/session-stop', { sessionId: id }) } catch {}
+    try {
+      const agent = agents?.get?.(id)
+      if (typeof agent?.cancel === 'function') agent.cancel({ kind: 'disposed' })
+      if (typeof agent?.whenIdle === 'function') {
+        await Promise.race([agent.whenIdle().catch(() => {}), sleep(1500)])
+      }
+    } catch {}
+  }
+  for (const id of all) {
+    try {
+      const entry = sessions?.store?.get?.(id)
+      if (entry !== undefined && typeof entry.detach === 'function') entry.detach()
+    } catch {}
+    try {
+      const agentEntry = agents?.store?.get?.(id)
+      if (agentEntry !== undefined && typeof agents.detachEntered === 'function') {
+        agents.detachEntered(agentEntry)
+      }
+    } catch {}
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const stillLoaded = all.some(id => isLoaded(sessions, agents, id))
+    const stillPending = typeof persistence?.hasPendingSession === 'function'
+      && all.some(id => persistence.hasPendingSession(id) === true)
+    if (!stillLoaded && !stillPending) return { released: true, ids: all }
+    await sleep(50)
+  }
+  return { released: false, ids: all, blocked: all.filter(id => isLoaded(sessions, agents, id)) }
+}
+
+async function protectedSessionIds(ctx, home) {
+  const keep = new Set()
+  const persistence = ctx.get('sessionPersistence')
+  try {
+    for (const snapshot of await persistence.list()) {
+      if (snapshot?.header?.id) keep.add(snapshot.header.id)
+    }
+  } catch {}
+  try {
+    for (const session of ctx.get('sessions')?.list?.() || []) {
+      if (session?.id) keep.add(session.id)
+    }
+  } catch {}
+  for (const entry of await listTrash()) {
+    keep.add(entry.sessionId)
+    for (const child of entry.children || []) keep.add(child)
+  }
+  for (const entry of await loadPending(home)) keep.add(entry.sessionId)
+  return keep
+}
+
+async function cleanupOrphanProjcache(ctx, home) {
+  const root = join(home, 'storages', 'session_projcache', 'sessions')
+  if (!await pathExists(root)) return []
+  const keep = await protectedSessionIds(ctx, home)
+  const removed = []
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const match = /^((?:session-)?[0-9a-f-]{36})\.json(?:\.bak\..*)?$/i.exec(entry.name)
+    if (!match || keep.has(match[1])) continue
+    const full = join(root, entry.name)
+    await safeRemove(home, full)
+    removed.push(full)
+  }
+  return removed
+}
+
+async function cleanupOrphanSubagents(ctx, home) {
+  const root = join(home, 'sessions')
+  if (!await pathExists(root)) return []
+  const persistence = ctx.get('sessionPersistence')
+  const registry = ctx.get('workspaceRegistry')
+  const keep = await protectedSessionIds(ctx, home)
+  const removed = []
+  for (const project of await readdir(root, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue
+    const projectDir = join(root, project.name)
+    for (const item of await readdir(projectDir, { withFileTypes: true })) {
+      if (!item.isDirectory() || keep.has(item.name)) continue
+      let header = null
+      try {
+        const handle = await persistence.open(item.name, 'read')
+        try {
+          const batch = await handle.read(0, 1)
+          const first = batch?.events?.[0]
+          header = first?.data?.header || first?.data
+        } finally {
+          await handle.close()
+        }
+      } catch { continue }
+      const origin = String(header?.origin || '')
+      const parent = header?.parentSession
+      if (!origin.includes('subagent') || typeof parent !== 'string' || keep.has(parent)) continue
+      const dir = join(projectDir, item.name)
+      await safeRemove(home, dir)
+      await safeRemove(home, join(home, 'storages', 'session_projcache', 'sessions', `${item.name}.json`))
+      for (const spill of await collectSpillDirs(item.name)) {
+        const spillRoot = rootForPath(spill, home, resolveSpillRoots(ctx))
+        if (spillRoot) await safeRemove(spillRoot, spill)
+      }
+      await detachRegistrations(registry, [item.name])
+      await broadcastRemoved(ctx, [item.name])
+      removed.push(item.name)
+    }
+  }
+  return removed
+}
+
+export async function runHygiene(ctx, home = resolveDshHome()) {
+  let cache = []
+  let orphans = []
+  try { cache = await cleanupOrphanProjcache(ctx, home) } catch {}
+  try { orphans = await cleanupOrphanSubagents(ctx, home) } catch {}
+  return { cache, orphans }
+}
+
 async function checkActivity(ctx, ids) {
   const active = []
+  const liveSessions = ctx.get('sessions')
   for (const id of ids) {
+    try {
+      if (liveSessions?.get?.(id) !== undefined) {
+        active.push({ sessionId: id, activity: [{ kind: 'live-session', message: '会话仍驻留在宿主活动注册表，删除可能被后台写回复活' }] })
+        continue
+      }
+    } catch {}
     try {
       const result = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]))
       if (Array.isArray(result) && result.length > 0) active.push({ sessionId: id, activity: result })
@@ -561,6 +860,25 @@ async function checkActivity(ctx, ids) {
     }
   }
   return active
+}
+
+export async function inspectSession(ctx, sessionId) {
+  const id = assertSessionId(sessionId)
+  const live = ctx.get('sessions')?.get?.(id) !== undefined
+  const persistence = ctx.get('sessionPersistence')
+  const snapshot = persistence?.stat ? await persistence.stat(id).catch(() => undefined) : undefined
+  const pending = typeof persistence?.hasPendingSession === 'function'
+    ? persistence.hasPendingSession(id) === true : false
+  const activity = await checkActivity(ctx, [id])
+  return {
+    sessionId: id,
+    live,
+    pending,
+    persisted: Boolean(snapshot),
+    location: snapshot?.location?.path || null,
+    active: activity.length > 0,
+    activity,
+  }
 }
 
 async function readWorkspaceSets(ctx) {
@@ -601,8 +919,6 @@ async function jsonRewriteItems(map, home, file, mutator, category, risk) {
     if (changed) {
       addItem(map, makeItem('rewrite-json', category, file, {
         content: JSON.stringify(parsed, null, 2),
-        backup: true,
-        note: '原文件修改前自动备份',
         risk,
       }))
     }
@@ -615,9 +931,16 @@ export async function buildScope(ctx, { sessionId, mode }) {
   const home = resolveDshHome()
   const persistence = ctx.get('sessionPersistence')
   const registry = ctx.get('workspaceRegistry')
-  const { closure, headers } = await buildClosure(registry, persistence, rootId)
+  const { closure, headers } = await buildClosure(ctx, registry, persistence, rootId)
   const ids = [...closure]
   const active = await checkActivity(ctx, ids)
+  for (const id of ids) {
+    try {
+      if (typeof persistence.hasPendingSession === 'function' && persistence.hasPendingSession(id) === true) {
+        active.push({ sessionId: id, activity: [{ kind: 'pending-session', message: '会话尚未落盘，没有可删除的日志文件' }] })
+      }
+    } catch {}
+  }
 
   const items = new Map()
   const warnings = []
@@ -695,7 +1018,7 @@ export async function buildScope(ctx, { sessionId, mode }) {
       archived: [...archived],
       active,
       warnings,
-      risks: ['轻度删除会把日志、投影缓存与溢出目录移入本机回收站，可恢复；附件与工作区产物原样保留。'],
+      risks: ['回收删除会把日志、投影缓存与溢出目录移入本机回收站，可恢复；到期后将按正常删除逻辑永久移除；附件与工作区产物原样保留。'],
       items: [...items.values()],
     }
     return { ...scope, digest: digestOf({ mode, sessionId: rootId, items: scope.items }) }
@@ -778,7 +1101,7 @@ export async function buildScope(ctx, { sessionId, mode }) {
     }, ['recent.json'])
     await scanTextFiles(join(home, 'storages', 'cost-meter', 'ledger.json.billion-context'), ids, (file, bytes) => {
       addItem(items, makeItem('delete', 'billion-context 分片', file, {
-        bytes, backup: true, note: '命中会话 ID 的整片删除，删除前自动备份',
+        bytes, note: '命中会话 ID 的整片直接删除，不创建备份',
       }))
     })
     await jsonRewriteItems(items, home, join(home, 'storages', 'cost-meter', 'ledger.json.details-cache', 'recent.json'), (data) => {
@@ -800,7 +1123,7 @@ export async function buildScope(ctx, { sessionId, mode }) {
         }
       }
       return changed
-    }, '成本统计总账', '按剩余会话重算每日汇总，可能与历史对账有细微差异；修改前自动备份')
+    }, '成本统计总账', '按剩余会话重算每日汇总，可能与历史对账有细微差异；直接改写，不创建备份')
     await jsonRewriteItems(items, home, join(home, 'storages', 'archive_manager_favorites.json'), (data) => {
       const list = data?.global?.favoriteSessionIds
       if (!Array.isArray(list)) return false
@@ -810,8 +1133,8 @@ export async function buildScope(ctx, { sessionId, mode }) {
     }, '收藏会话登记', '移除已删除会话的收藏标记')
 
     risks.push('深度删除会从工作区删除可证明为本会话新建且内容/时间均未改动的文件；其余工作区文件仅列出跳过。')
-    risks.push('成本统计总账将按剩余会话重新汇总，历史报表数字可能变化；修改前自动备份。')
-    risks.push('billion-context 分片按会话 ID 文本命中整片删除，删除前自动备份；若同片含其他会话派生统计需留意。')
+    risks.push('成本统计总账将按剩余会话重新汇总，历史报表数字可能变化；直接改写，不创建任何备份。')
+    risks.push('billion-context 分片按会话 ID 文本命中整片直接删除，不创建备份；若同片含其他会话派生统计需留意。')
     risks.push('已删除会话及子代理会话不可恢复，请确认清单。')
   } else {
     risks.push('正常删除为永久删除：会话日志、投影缓存、独占附件、溢出目录与工作区登记均会被移除；不碰共享附件与工作区产物。')
@@ -838,25 +1161,34 @@ export async function buildScope(ctx, { sessionId, mode }) {
   return { ...scope, digest: digestOf({ mode, sessionId: rootId, items: scope.items }) }
 }
 
-async function backupBeforeRewrite(file) {
-  const text = await readFile(file, 'utf8')
-  const backup = `${file}.bak-dsh-delete-category-${Date.now()}`
-  await writeFile(backup, text, 'utf8')
-  return backup
-}
-
-export async function executeScope(ctx, scope) {
+export async function executeScope(ctx, scope, options = {}) {
   const home = resolveDshHome()
   const registry = ctx.get('workspaceRegistry')
+  const release = await forceReleaseSessions(ctx, [scope.sessionId])
+  if (!release.released) {
+    await enqueuePending(scope.sessionId, scope.mode, home)
+    return {
+      ok: false,
+      code: 'RELEASE_FAILED',
+      message: '宿主仍持有该会话，已登记待重试队列，未归档也未修改会话文件',
+      blocked: release.blocked || [],
+    }
+  }
   const fresh = await buildScope(ctx, { sessionId: scope.sessionId, mode: scope.mode })
   if (fresh.active.length > 0) {
-    return { ok: false, code: 'SESSION_ACTIVE', message: '会话仍在运行，请先停止后再删除', active: fresh.active }
+    await enqueuePending(scope.sessionId, scope.mode, home)
+    return {
+      ok: false,
+      code: 'RELEASE_FAILED',
+      message: '会话仍被宿主活动计数占用，已登记待重试队列',
+      active: fresh.active,
+    }
   }
   if (fresh.digest !== scope.digest) {
     return { ok: false, code: 'STALE_SCOPE', message: '删除范围已变化，请重新预览确认' }
   }
   if (scope.mode === 'light') {
-    return executeLight(ctx, fresh)
+    return executeLight(ctx, fresh, options)
   }
   return executePermanent(ctx, fresh, home, registry)
 }
@@ -900,7 +1232,6 @@ async function removeItems(items, home) {
   for (const item of items) {
     if (item.action === 'delete') {
       try {
-        if (item.backup) await backupBeforeRewrite(item.path)
         await safeRemove(item.root || home, item.path)
         removed.push(item.path)
       } catch (error) {
@@ -908,7 +1239,6 @@ async function removeItems(items, home) {
       }
     } else if (item.action === 'rewrite-json') {
       try {
-        if (item.backup) await backupBeforeRewrite(item.path)
         await writeFile(item.path, item.content, 'utf8')
         removed.push(item.path)
       } catch (error) {
@@ -924,22 +1254,41 @@ async function executePermanent(ctx, scope, home, registry) {
   const deleted = await removeItems(scope.items, home)
   await detachRegistrations(registry, ids)
   await broadcastRemoved(ctx, ids)
+  await runHygiene(ctx, home)
   return { ok: true, mode: scope.mode, removed: deleted.length, ids }
 }
 
-async function executeLight(ctx, scope) {
+async function executeLight(ctx, scope, options = {}) {
   const root = trashRoot(resolveDshHome())
   const home = resolveDshHome()
   const spillRoots = resolveSpillRoots(ctx)
   const entryId = `${Date.now()}-${shortId(scope.sessionId)}`
   const entryDir = join(root, entryId)
   await mkdir(entryDir, { recursive: true })
+  const createdAt = Date.now()
+  const settings = await loadSettings(home)
+  const normalScope = await buildScope(ctx, { sessionId: scope.sessionId, mode: 'normal' })
+  const normalItems = normalScope.items
+    .filter(item => item.action !== 'trash' && !['会话日志目录', '投影缓存', '临时溢出目录'].includes(item.category))
+    .map(item => ({
+      action: item.action,
+      category: item.category,
+      path: item.path,
+      bytes: item.bytes,
+      note: item.note,
+      reason: item.reason,
+      content: item.content,
+      root: item.root && item.root !== home ? item.root : undefined,
+    }))
   const manifest = {
     entryId,
-    createdAt: Date.now(),
+    createdAt,
+    expiresAt: settings.retentionDays > 0 ? createdAt + settings.retentionDays * 24 * 60 * 60 * 1000 : null,
     sessionId: scope.sessionId,
     children: scope.children,
     moves: [],
+    normalItems,
+    displayTitle: options.displayTitle || null,
     detach: [],
     pinned: scope.pinned || [],
     archived: scope.archived || [],
@@ -979,7 +1328,7 @@ async function executeLight(ctx, scope) {
     }
     await writeFile(join(entryDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
     await broadcastRemoved(ctx, [scope.sessionId, ...scope.children])
-    return { ok: true, mode: 'light', entryId, moved: manifest.moves.length }
+    return { ok: true, mode: 'light', entryId, moved: manifest.moves.length, expiresAt: manifest.expiresAt }
   } catch (error) {
     // 搬迁失败时按反向清单尽量回滚
     for (const move of manifest.moves.reverse()) {
@@ -1009,6 +1358,10 @@ export async function listTrash() {
         entryId: manifest.entryId,
         sessionId: manifest.sessionId,
         createdAt: manifest.createdAt,
+        expiresAt: manifest.expiresAt ?? null,
+        displayTitle: manifest.displayTitle || null,
+        children: manifest.children || [],
+        hasNormalItems: Array.isArray(manifest.normalItems) && manifest.normalItems.length > 0,
         moved: manifest.moves?.length || 0,
       })
     } catch {}
@@ -1016,7 +1369,7 @@ export async function listTrash() {
   return entries.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
 }
 
-export async function restoreTrash(ctx, entryId) {
+export async function restoreTrash(ctx, entryId, options = {}) {
   const home = resolveDshHome()
   const spillRoots = resolveSpillRoots(ctx)
   const entryDir = join(trashRoot(home), entryId)
@@ -1025,11 +1378,28 @@ export async function restoreTrash(ctx, entryId) {
   const ids = [manifest.sessionId, ...(manifest.children || [])]
   const active = await checkActivity(ctx, ids)
   if (active.length > 0) return { ok: false, code: 'SESSION_ACTIVE', message: '目标会话正在运行，无法恢复', active }
+  const rootForMove = (move) => move.fromRoot || rootForPath(move.from, home, spillRoots) || home
+  const conflicts = []
   for (const move of manifest.moves) {
-    if (await pathExists(move.from)) throw new Error(`恢复目标已存在：${move.from}`)
+    if (await pathExists(move.from)) conflicts.push(move.from)
+  }
+  const strategy = options.onConflict || 'ask'
+  if (conflicts.length && strategy === 'ask') {
+    return { ok: false, code: 'RESTORE_CONFLICT', message: '恢复目标已存在，请选择覆盖或跳过', conflicts }
+  }
+  if (conflicts.length && strategy === 'fail') {
+    throw new Error(`恢复目标已存在：${conflicts[0]}`)
   }
   for (const move of manifest.moves) {
-    await safeMoveBetween(home, move.to, move.fromRoot || rootForPath(move.from, home, spillRoots) || home, move.from)
+    const targetRoot = rootForMove(move)
+    if (await pathExists(move.from)) {
+      if (strategy === 'skip') {
+        await safeRemove(home, move.to)
+        continue
+      }
+      await safeRemove(targetRoot, move.from)
+    }
+    await safeMoveBetween(home, move.to, targetRoot, move.from)
   }
   const registry = ctx.get('workspaceRegistry')
   for (const entry of manifest.detach || []) {
@@ -1044,6 +1414,27 @@ export async function restoreTrash(ctx, entryId) {
   await rm(entryDir, { recursive: true, force: true })
   await broadcastAdded(ctx, ids)
   return { ok: true, restored: ids }
+}
+
+export async function removeTrashEntry(ctx, entryId) {
+  const home = resolveDshHome()
+  const entryDir = join(trashRoot(home), entryId)
+  if (!/^[0-9]+-[0-9a-f]{12,32}$/i.test(entryId || '')) throw new Error('invalid trash entry')
+  const manifest = JSON.parse(await readFile(join(entryDir, 'manifest.json'), 'utf8'))
+  await finalizeTrashEntry(ctx, home, entryDir, manifest)
+  return { ok: true, removed: entryId }
+}
+
+export async function dismissTrashEntry(entryId) {
+  const home = resolveDshHome()
+  const entryDir = join(trashRoot(home), entryId)
+  if (!/^[0-9]+-[0-9a-f]{12,32}$/i.test(entryId || '')) throw new Error('invalid trash entry')
+  const manifest = join(entryDir, 'manifest.json')
+  const dismissed = join(entryDir, 'dismissed.json')
+  if (!await pathExists(manifest)) throw new Error('trash entry already dismissed')
+  await writeFile(dismissed, await readFile(manifest, 'utf8'), 'utf8')
+  await rm(manifest, { force: true })
+  return { ok: true, dismissed: entryId }
 }
 
 export function describeBytes(bytes) {
