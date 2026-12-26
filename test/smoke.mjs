@@ -18,6 +18,22 @@ const childLogDir = join(home, 'sessions', '--D-test--', childId)
 const proj = join(home, 'storages', 'session_projcache', 'sessions', `${rootId}.json`)
 const spill = join(temp, 'dsh-spill-abc', `session-${createHash('sha256').update(rootId).digest('hex').slice(0, 12)}`)
 const artifact = join(work, 'new.txt')
+
+async function findBackups(dir) {
+  const out = []
+  const queue = [dir]
+  while (queue.length) {
+    const current = queue.shift()
+    let entries = []
+    try { entries = await readdir(current, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) queue.push(full)
+      else if (entry.name.includes('.bak-dsh-delete-category-')) out.push(full)
+    }
+  }
+  return out
+}
 const existing = join(work, 'existing.txt')
 const exclusiveAttachment = join(home, 'attachments', 'v1', 'objects', exclusiveHex.slice(0, 2), exclusiveHex)
 const sharedAttachment = join(home, 'attachments', 'v1', 'objects', sharedHex.slice(0, 2), sharedHex)
@@ -109,6 +125,34 @@ async function fixture() {
 }
 
 try {
+  const makeReleaseCtx = (baseCtx, running = false) => {
+    const sessionStore = new Map([[rootId, { id: rootId, detach() { sessionStore.delete(rootId) } }]])
+    const agentStore = new Map([[rootId, {
+      id: rootId,
+      status: running ? 'running' : 'idle',
+      cancel() { this.status = 'idle' },
+      whenIdle: async () => {},
+    }]])
+    return {
+      ...baseCtx,
+      get(key) {
+        if (key === 'sessions') return {
+          get: id => sessionStore.get(id),
+          list: () => [...sessionStore.values()],
+          store: sessionStore,
+        }
+        if (key === 'agents') return {
+          get: id => agentStore.get(id),
+          store: agentStore,
+          detachEntered(entry) { agentStore.delete(entry.id) },
+        }
+        return baseCtx.get(key)
+      },
+      parallel: async () => {},
+      waterfall: async () => [],
+    }
+  }
+
   // 1. light -> trash -> restore
   let env = await fixture()
   let scope = await core.buildScope(env.ctx, { sessionId: rootId, mode: 'light' })
@@ -145,6 +189,7 @@ try {
   assert.equal(await core.pathExists(sharedAttachment), true)
   assert.equal(await core.pathExists(artifact), true)
   assert.ok(env.emitted.some(([name, id]) => name === 'api-session/removed' && id === rootId))
+  assert.deepEqual(await findBackups(home), [])
   console.log('PASS normal delete')
 
   // 3. deep
@@ -159,8 +204,7 @@ try {
   assert.equal(await core.pathExists(existing), true)
   assert.equal(JSON.parse(await readFile(recent, 'utf8')).sessions.length, 1)
   assert.equal(JSON.parse(await readFile(ledger, 'utf8')).days[0].input, 4)
-  const backups = await readdir(join(home, 'storages', 'cost-meter'))
-  assert.ok(backups.some(name => name.startsWith('ledger.json.bak-dsh-delete-category-')))
+  assert.deepEqual(await findBackups(home), [])
   console.log('PASS deep delete')
 
   // 4. active session blocked
@@ -170,9 +214,26 @@ try {
   assert.equal(scope.active.length, 2)
   res = await core.executeScope(busyCtx, scope)
   assert.equal(res.ok, false)
-  assert.equal(res.code, 'SESSION_ACTIVE')
+  assert.equal(res.code, 'RELEASE_FAILED')
   assert.equal(await core.pathExists(logDir), true)
-  console.log('PASS active-session gate')
+  assert.ok((await core.loadPending(home)).some(e => e.sessionId === rootId))
+  const drained = await core.drainPendingRetries(makeReleaseCtx(env.ctx, true))
+  assert.equal(drained.remaining, 0)
+  assert.equal(await core.pathExists(logDir), false)
+  assert.equal((await core.loadPending(home)).length, 0)
+  console.log('PASS active-session retry queue')
+
+  // 4b. live session released directly then deleted
+  env = await fixture()
+  const releaseCtx = makeReleaseCtx(env.ctx, true)
+  scope = await core.buildScope(releaseCtx, { sessionId: rootId, mode: 'normal' })
+  res = await core.executeScope(releaseCtx, scope)
+  assert.equal(res.ok, true)
+  assert.equal(releaseCtx.get('sessions').store.size, 0)
+  assert.equal(releaseCtx.get('agents').store.size, 0)
+  assert.equal(await core.pathExists(logDir), false)
+  assert.equal(await core.pathExists(proj), false)
+  console.log('PASS live-session direct release')
 
   // 5. trash retention 1-7 days / never
   env = await fixture()
@@ -195,6 +256,93 @@ try {
   assert.equal(await core.cleanExpiredTrash(home).then(r => r.length), 0)
   assert.equal(await core.pathExists(freshEntry), true)
   console.log('PASS trash retention')
+
+  // 6. v1.0.4: recycle delete stores expiresAt + normalItems, expiry runs normal delete
+  env = await fixture()
+  const saved = await core.saveSettings({ retentionDays: 2, confirmAfter: { deep: true, normal: true, light: false } }, home)
+  assert.equal(saved.retentionDays, 2)
+  assert.deepEqual(saved.confirmAfter, { deep: true, normal: true, light: false })
+  scope = await core.buildScope(env.ctx, { sessionId: rootId, mode: 'light' })
+  res = await core.executeScope(env.ctx, scope, { displayTitle: '测试会话名称' })
+  const entry = (await core.listTrash())[0]
+  assert.equal(entry.displayTitle, '测试会话名称')
+  assert.equal(typeof entry.expiresAt, 'number')
+  assert.equal(entry.hasNormalItems, true)
+  const manifest = JSON.parse(await readFile(join(core.trashRoot(home), entry.entryId, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.expiresAt, manifest.createdAt + 2 * 86400000)
+  assert.ok(Array.isArray(manifest.normalItems))
+  manifest.expiresAt = Date.now() - 1
+  await writeFile(join(core.trashRoot(home), entry.entryId, 'manifest.json'), JSON.stringify(manifest, null, 2))
+  const expired = await core.cleanExpiredTrash(env.ctx, home)
+  assert.deepEqual(expired, [entry.entryId])
+  assert.equal(await core.pathExists(exclusiveAttachment), false)
+  assert.equal(await core.pathExists(sharedAttachment), true)
+  assert.equal(await core.listTrash().then(a => a.length), 0)
+  assert.equal((await findBackups(home)).length, 0)
+  console.log('PASS recycle delete expiry normal-delete chain')
+
+  // 7. restore conflict ask/overwrite/skip + dismiss + remove-trash
+  env = await fixture()
+  scope = await core.buildScope(env.ctx, { sessionId: rootId, mode: 'light' })
+  res = await core.executeScope(env.ctx, scope)
+  const conflictEntry = (await core.listTrash())[0]
+  await writeFile(proj, 'regenerated')
+  let conflict = await core.restoreTrash(env.ctx, conflictEntry.entryId)
+  assert.equal(conflict.ok, false)
+  assert.equal(conflict.code, 'RESTORE_CONFLICT')
+  assert.ok(conflict.conflicts.includes(proj))
+  conflict = await core.restoreTrash(env.ctx, conflictEntry.entryId, { onConflict: 'skip' })
+  assert.equal(conflict.ok, true)
+  assert.equal(await readFile(proj, 'utf8'), 'regenerated')
+  assert.equal(await core.pathExists(logDir), true)
+  assert.equal(await core.listTrash().then(a => a.length), 0)
+
+  env = await fixture()
+  scope = await core.buildScope(env.ctx, { sessionId: rootId, mode: 'light' })
+  res = await core.executeScope(env.ctx, scope)
+  const dismissEntry = (await core.listTrash())[0]
+  const trashedLog = join(core.trashRoot(home), dismissEntry.entryId, 'logs', rootId)
+  await core.dismissTrashEntry(dismissEntry.entryId)
+  assert.equal(await core.listTrash().then(a => a.length), 0)
+  assert.equal(await core.pathExists(trashedLog), true)
+  env = await fixture()
+  scope = await core.buildScope(env.ctx, { sessionId: rootId, mode: 'light' })
+  res = await core.executeScope(env.ctx, scope)
+  const removeEntry = (await core.listTrash())[0]
+  await core.removeTrashEntry(env.ctx, removeEntry.entryId)
+  assert.equal(await core.pathExists(logDir), false)
+  assert.equal(await core.pathExists(join(core.trashRoot(home), removeEntry.entryId)), false)
+  assert.equal(await core.pathExists(exclusiveAttachment), false)
+  console.log('PASS restore conflict + dismiss + remove-trash')
+
+  // 8. v1.0.4 defaults: post-delete confirmations all ON, independent toggles
+  env = await fixture()
+  assert.deepEqual((await core.loadSettings(home)).confirmAfter, { deep: true, normal: true, light: true })
+  await core.saveSettings({ confirmAfter: { deep: false } }, home)
+  assert.deepEqual((await core.loadSettings(home)).confirmAfter, { deep: false, normal: true, light: true })
+  await core.saveSettings({ confirmAfter: { deep: true } }, home)
+  assert.deepEqual((await core.loadSettings(home)).confirmAfter, { deep: true, normal: true, light: true })
+  console.log('PASS post-delete confirmation defaults')
+
+  // 9. live session in host registry blocks deletion (no resurrection)
+  env = await fixture()
+  const liveCtx = {
+    ...env.ctx,
+    get(key) {
+      if (key === 'sessions') return { get: (id) => (id === rootId ? { id } : undefined), list: () => [{ id: rootId }] }
+      return env.ctx.get(key)
+    },
+  }
+  scope = await core.buildScope(liveCtx, { sessionId: rootId, mode: 'normal' })
+  assert.equal(scope.active.length, 1)
+  assert.equal(scope.active[0].activity[0].kind, 'live-session')
+  res = await core.executeScope(liveCtx, scope)
+  assert.equal(res.ok, false)
+  assert.equal(res.code, 'RELEASE_FAILED')
+  assert.equal(await core.pathExists(logDir), true)
+  const info = await core.inspectSession(liveCtx, rootId)
+  assert.equal(info.live, true)
+  console.log('PASS live-session release failure retry')
 } finally {
   await rm(base, { recursive: true, force: true }).catch(() => {})
 }
